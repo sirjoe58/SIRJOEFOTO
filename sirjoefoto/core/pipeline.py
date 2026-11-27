@@ -126,7 +126,76 @@ class Pipeline:
                 self.log(f"Errore su {r['path']}: {e}")
         return total
 
+    def _analyze_video(self, r, faces, clip, genres, gvecs):
+        from . import video as vd
+        db = self.db
+        pid, path, stage = r["id"], r["path"], r["stage"]
+        frames = None
+        if not stage & ST_META:
+            rec, frames = vd.analyze_video(path, pid)
+            cols = ", ".join(f"{k}=?" for k in rec)
+            db.ex(f"UPDATE photos SET {cols}, stage=stage|1, error=NULL WHERE id=?", (*rec.values(), pid))
+        need_faces = faces and not stage & ST_FACES
+        need_clip = clip and not stage & ST_CLIP
+        if not (need_faces or need_clip):
+            return
+        if frames is None:
+            frames = [(t, rgb) for t, rgb, _ in vd.sample_frames(path)[0]]
+        if not frames:
+            db.ex("UPDATE photos SET stage=stage|?|? WHERE id=?", (ST_FACES if faces else 0, ST_CLIP if clip else 0, pid))
+            return
+        if need_faces:
+            db.ex("DELETE FROM faces WHERE photo_id=? AND confirmed=0", (pid,))
+            if not db.val("SELECT COUNT(*) FROM faces WHERE photo_id=?", (pid,)):
+                from .faces import ear_to_open
+                found = []
+                for t, rgb in frames[:10]:
+                    for f in faces.analyze(rgb):
+                        found.append((t, rgb, f))
+                # la stessa persona compare in più fotogrammi: tengo il volto migliore
+                found.sort(key=lambda c: -(c[2]["score"] * (c[2]["box"][2] - c[2]["box"][0])))
+                kept = []
+                for t, rgb, f in found:
+                    if any(float(k[2]["emb"] @ f["emb"]) > 0.5 for k in kept):
+                        continue
+                    kept.append((t, rgb, f))
+                rows = []
+                for t, rgb, f in kept:
+                    h, w = rgb.shape[:2]
+                    x1, y1, x2, y2 = f["box"]
+                    smile = None
+                    if clip:
+                        pad = int((x2 - x1) * 0.25)
+                        crop = rgb[max(0, int(y1) - pad):int(y2) + pad, max(0, int(x1) - pad):int(x2) + pad]
+                        if crop.size:
+                            smile = clip.smile(crop)
+                    rows.append((pid, x1 / w, y1 / h, (x2 - x1) / w, (y2 - y1) / h, f["score"],
+                                 f["emb"].tobytes(), ear_to_open(f["ear"]), smile, t))
+                if rows:
+                    db.exmany("INSERT INTO faces(photo_id,x,y,w,h,score,emb,eyes_open,smile,t) VALUES(?,?,?,?,?,?,?,?,?,?)", rows)
+            fc = db.q("SELECT smile FROM faces WHERE photo_id=? AND ignored=0", (pid,))
+            sm = [x["smile"] for x in fc if x["smile"] is not None]
+            db.ex("UPDATE photos SET face_count=?, eyes=NULL, smile=?, stage=stage|2 WHERE id=?",
+                  (len(fc), (float(np.mean(sm)) if sm else None), pid))
+        if need_clip:
+            embs = clip.encode_images([rgb for _, rgb in frames])
+            db.ex("DELETE FROM video_frames WHERE photo_id=?", (pid,))
+            db.exmany("INSERT OR REPLACE INTO video_frames(photo_id,t,clip) VALUES(?,?,?)",
+                      [(pid, t, e.astype(np.float16).tobytes()) for (t, _), e in zip(frames, embs)])
+            mean = md_norm(embs.mean(0))
+            aes_all = sorted((clip.aesthetic(e) for e in embs), reverse=True)
+            aes = float(np.mean(aes_all[:max(1, len(aes_all) // 2)]))
+            db.ex("UPDATE photos SET clip=?, aesthetic=?, stage=stage|4 WHERE id=?", (mean.astype(np.float16).tobytes(), aes, pid))
+            if gvecs is not None:
+                from .clip_ai import classify
+                sel = classify(mean[None], gvecs)[0]
+                db.ex("DELETE FROM photo_genres WHERE photo_id=? AND manual=0", (pid,))
+                db.exmany("INSERT OR IGNORE INTO photo_genres(photo_id,genre_id,score) VALUES(?,?,?)",
+                          [(pid, genres[gi]["id"], p) for gi, p in sel])
+
     def _analyze_one(self, r, faces, clip, genres, gvecs):
+        if r["is_video"]:
+            return self._analyze_video(r, faces, clip, genres, gvecs)
         db = self.db
         pid, path, stage = r["id"], r["path"], r["stage"]
         rgb = None
@@ -288,7 +357,7 @@ class Pipeline:
     def find_duplicates(self):
         db = self.db
         self.progress("Cerco foto doppie e quasi uguali…", 0, 0)
-        rows = db.q("SELECT id, sha1, phash, taken, quality FROM photos WHERE missing=0 AND phash IS NOT NULL ORDER BY taken")
+        rows = db.q("SELECT id, sha1, phash, taken, quality, is_video, duration FROM photos WHERE missing=0 AND phash IS NOT NULL ORDER BY taken")
         parent = {r["id"]: r["id"] for r in rows}
 
         def find(a):
@@ -315,10 +384,11 @@ class Pipeline:
         for i in range(n):
             j = i + 1
             while j < n and times[j] - times[i] <= 600:  # scatti entro 10 minuti
-                if bin(hashes[i] ^ hashes[j]).count("1") <= th:
+                if bin(hashes[i] ^ hashes[j]).count("1") <= th and _same_kind(rows[i], rows[j]):
                     union(rows[i]["id"], rows[j]["id"])
                 j += 1
         # stesse foto con date diverse (copie): impronta quasi identica
+        rows_by_id = {r["id"]: r for r in rows}
         by_hash = defaultdict(list)
         for r, hv in zip(rows, hashes):
             by_hash[hv >> 40].append((r["id"], hv))
@@ -327,7 +397,7 @@ class Pipeline:
                 continue
             for a in range(len(lst)):
                 for b in range(a + 1, len(lst)):
-                    if bin(lst[a][1] ^ lst[b][1]).count("1") <= 3:
+                    if bin(lst[a][1] ^ lst[b][1]).count("1") <= 3 and _same_kind(rows_by_id[lst[a][0]], rows_by_id[lst[b][0]]):
                         union(lst[a][0], lst[b][0])
         groups = defaultdict(list)
         for r in rows:
@@ -344,13 +414,17 @@ class Pipeline:
 
     def compute_quality(self):
         db = self.db
-        rows = db.q("SELECT id, sharp, exposure, aesthetic, eyes, smile, face_count, is_video FROM photos WHERE missing=0")
+        rows = db.q("SELECT id, sharp, exposure, aesthetic, eyes, smile, face_count, is_video, duration, shake FROM photos WHERE missing=0")
         upd = []
         for r in rows:
             sharp = r["sharp"] if r["sharp"] is not None else 0.5
             expo = r["exposure"] if r["exposure"] is not None else 0.5
             aes = r["aesthetic"] if r["aesthetic"] is not None else 0.5
-            if r["face_count"]:
+            if r["is_video"]:
+                steady = 1 - (r["shake"] if r["shake"] is not None else 0.3)
+                dur = float(np.clip(((r["duration"] or 0) - 1) / 4, 0, 1))
+                q = 0.28 * sharp + 0.20 * expo + 0.27 * aes + 0.15 * steady + 0.10 * dur
+            elif r["face_count"]:
                 eyes = r["eyes"] if r["eyes"] is not None else 0.7
                 smile = r["smile"] if r["smile"] is not None else 0.5
                 q = 0.30 * sharp + 0.18 * expo + 0.27 * aes + 0.15 * eyes + 0.10 * smile
@@ -361,7 +435,7 @@ class Pipeline:
 
     def mark_best(self):
         th = self.db.getf("best_threshold", 62)
-        self.db.ex("UPDATE photos SET best=CASE WHEN quality>=? AND dup_best=1 AND is_video=0 "
+        self.db.ex("UPDATE photos SET best=CASE WHEN quality>=? AND dup_best=1 AND (is_video=0 OR duration>=3) "
                    "AND id NOT IN (SELECT photo_id FROM photo_genres pg JOIN genres g ON g.id=pg.genre_id "
                    "WHERE g.name IN ('Documenti','Screenshot') AND pg.score>0.35) THEN 1 ELSE 0 END", (th,))
 
@@ -420,6 +494,16 @@ class Pipeline:
         self.postprocess()
         self.progress("Catalogo aggiornato", 1, 1)
         return n
+
+
+def _same_kind(a, b):
+    """Foto con foto; video con video solo se di durata simile."""
+    if a["is_video"] != b["is_video"]:
+        return False
+    if a["is_video"]:
+        da, db_ = a["duration"] or 0, b["duration"] or 0
+        return abs(da - db_) <= max(1.0, 0.05 * max(da, db_))
+    return True
 
 
 def md_norm(v):

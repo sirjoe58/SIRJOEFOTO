@@ -45,7 +45,18 @@ CREATE TABLE IF NOT EXISTS albums(
 CREATE TABLE IF NOT EXISTS album_photos(
     album_id INTEGER, photo_id INTEGER, pos INTEGER, caption TEXT, PRIMARY KEY(album_id, photo_id));
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS video_frames(
+    photo_id INTEGER, t REAL, clip BLOB, PRIMARY KEY(photo_id, t));
 """
+
+# colonne aggiunte nelle versioni successive (tabella, colonna, tipo)
+MIGRATIONS = [
+    ("photos", "duration", "REAL"),
+    ("photos", "shake", "REAL"),
+    ("photos", "thumb_t", "REAL"),
+    ("faces", "t", "REAL"),
+]
+SCHEMA_VERSION = 2
 
 # fasi di analisi (bit)
 ST_META = 1
@@ -60,6 +71,17 @@ class DB:
         self.path = str(path or db_path())
         con = self.con
         con.executescript(SCHEMA)
+        for tab, col, typ in MIGRATIONS:
+            cols = {r[1] for r in con.execute(f"PRAGMA table_info({tab})")}
+            if col not in cols:
+                con.execute(f"ALTER TABLE {tab} ADD COLUMN {col} {typ}")
+        ver = con.execute("SELECT value FROM settings WHERE key='schema'").fetchone()
+        ver = int(ver[0]) if ver else 1
+        if ver < 2:
+            # versione 1.1: i video vengono rianalizzati con le nuove funzioni
+            con.execute("UPDATE photos SET stage=0 WHERE is_video=1")
+        if ver < SCHEMA_VERSION:
+            con.execute("INSERT OR REPLACE INTO settings(key,value) VALUES('schema',?)", (str(SCHEMA_VERSION),))
         con.commit()
 
     @property

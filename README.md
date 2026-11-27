@@ -14,6 +14,7 @@ Catalogo fotografico per Windows con intelligenza artificiale **locale** (niente
 - **Importazione** da telefono/SD/chiavetta/NAS con controllo doppioni
 - **Stampa** (10×15, 13×18, 4/6/9 per pagina, provini), **fotolibro PDF**, **galleria web**, **presentazione** con musica
 - **Doppioni e da scartare** (copie, raffiche, sfocate, scure, occhi chiusi) → Cestino
+- **Video come le foto**: data e GPS dai metadati del video, persone riconosciute nei fotogrammi, generi, ricerca a parole dentro i video, qualità (nitidezza, luce, stabilità, durata), doppioni, video brevissimi o mossi da scartare, riproduzione nell'app, fotogrammi migliori salvati come foto
 - **Ritocchi** (ruota, ritaglia, raddrizza, migliora, B/N) salvati come copia
 - **Rinomina in blocco**, file **XMP** per altri programmi, **video**, **backup del catalogo** (anche sul NAS), aggiornamento automatico
 

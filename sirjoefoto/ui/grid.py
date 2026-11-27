@@ -28,7 +28,7 @@ class PhotoModel(QAbstractListModel):
         for s in range(0, len(self.ids), 900):
             chunk = self.ids[s:s + 900]
             q = ",".join("?" * len(chunk))
-            for r in self.db.q(f"SELECT p.id, p.taken, p.quality, p.best, p.is_video, p.filename, p.face_count, "
+            for r in self.db.q(f"SELECT p.id, p.taken, p.quality, p.best, p.is_video, p.filename, p.face_count, p.duration, "
                                f"pl.city FROM photos p LEFT JOIN places pl ON pl.id=p.place_id WHERE p.id IN ({q})", chunk):
                 self.meta[r["id"]] = r
 
@@ -48,6 +48,9 @@ class PhotoModel(QAbstractListModel):
             return THUMBS.get(pid)
         if role == Qt.ToolTipRole and m:
             t = f"<b>{m['filename']}</b><br>{(m['taken'] or '')[:16]}"
+            if m["is_video"] and m["duration"]:
+                from ..core.video import fmt_duration
+                t += f"<br>🎬 Video di {fmt_duration(m['duration'])}"
             if m["city"]:
                 t += f"<br>📍 {m['city']}"
             if m["quality"] is not None:

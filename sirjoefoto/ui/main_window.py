@@ -131,7 +131,7 @@ class MainWindow(QMainWindow):
         self.f_type = QComboBox()
         self.f_type.addItems(["Foto e video", "Solo foto", "Solo video"])
         self.f_sort = QComboBox()
-        self.f_sort.addItems(["Più recenti", "Più vecchie", "Qualità migliore", "Nome file"])
+        self.f_sort.addItems(["Più recenti", "Più vecchie", "Qualità migliore", "Nome file", "Video più lunghi"])
         self.f_best = QCheckBox("⭐ Solo migliori")
         self.f_nodup = QCheckBox("Nascondi doppioni")
         for lbl, w in (("Persona", self.f_person), ("Luogo", self.f_place), ("Genere", self.f_genre),
@@ -409,7 +409,8 @@ class MainWindow(QMainWindow):
         elif k == "video":
             where.append("p.is_video=1")
         elif k == "dups":
-            where.append("(p.dup_best=0 OR p.sharp<0.32 OR p.exposure<0.25 OR (p.face_count>0 AND p.eyes<0.25))")
+            where.append("(p.dup_best=0 OR p.sharp<0.32 OR p.exposure<0.25 OR (p.face_count>0 AND p.eyes<0.25) "
+                         "OR (p.is_video=1 AND (p.duration<2 OR p.shake>0.6)))")
             order = "p.dup_group, p.taken"
         elif k == "noplace":
             where.append("p.place_id IS NULL")
@@ -462,7 +463,8 @@ class MainWindow(QMainWindow):
             if self.f_nodup.isChecked() and k != "dups":
                 where.append("p.dup_best=1")
         if order is None:
-            order = {0: "p.taken DESC", 1: "p.taken ASC", 2: "p.quality DESC", 3: "p.filename"}[self.f_sort.currentIndex()]
+            order = {0: "p.taken DESC", 1: "p.taken ASC", 2: "p.quality DESC", 3: "p.filename",
+                     4: "COALESCE(p.duration, 0) DESC, p.taken DESC"}[self.f_sort.currentIndex()]
             if k == "album":
                 order = "(SELECT pos FROM album_photos WHERE album_id=%d AND photo_id=p.id), p.taken" % v[1]
         sql = f"SELECT p.id FROM photos p WHERE {' AND '.join(where)} ORDER BY {order}"
@@ -477,7 +479,7 @@ class MainWindow(QMainWindow):
             ids = self.query_ids()
             reasons = {}
             if self.view[0] == "dups":
-                for r in self.db.q(f"SELECT id, dup_best, sharp, exposure, eyes, face_count FROM photos WHERE id IN ({','.join(map(str, ids)) or '0'})"):
+                for r in self.db.q(f"SELECT id, dup_best, sharp, exposure, eyes, face_count, is_video, duration, shake FROM photos WHERE id IN ({','.join(map(str, ids)) or '0'})"):
                     rs = []
                     if not r["dup_best"]:
                         rs.append("doppione (c'è una versione migliore)")
@@ -487,6 +489,10 @@ class MainWindow(QMainWindow):
                         rs.append("troppo scura o chiara")
                     if r["face_count"] and r["eyes"] is not None and r["eyes"] < 0.25:
                         rs.append("occhi chiusi")
+                    if r["is_video"] and r["duration"] is not None and r["duration"] < 2:
+                        rs.append("video brevissimo (forse partito per sbaglio)")
+                    if r["is_video"] and r["shake"] is not None and r["shake"] > 0.6:
+                        rs.append("video molto mosso")
                     reasons[r["id"]] = ", ".join(rs)
         self.grid.model_.set_ids(ids, reasons)
         self._sel_changed()
@@ -524,7 +530,11 @@ class MainWindow(QMainWindow):
 
     def _clip_matrix(self):
         if self._clip_cache is None:
-            rows = self.db.q("SELECT id, clip FROM photos WHERE clip IS NOT NULL AND missing=0")
+            rows = self.db.q("SELECT id, clip FROM photos WHERE clip IS NOT NULL AND missing=0 AND is_video=0 "
+                             "UNION ALL SELECT vf.photo_id, vf.clip FROM video_frames vf JOIN photos p ON p.id=vf.photo_id "
+                             "WHERE p.missing=0 AND vf.clip IS NOT NULL "
+                             "UNION ALL SELECT id, clip FROM photos WHERE is_video=1 AND clip IS NOT NULL AND missing=0 "
+                             "AND id NOT IN (SELECT photo_id FROM video_frames)")
             if not rows:
                 return [], None
             ids = [r[0] for r in rows]
@@ -616,6 +626,9 @@ class MainWindow(QMainWindow):
                     self.add_files_to_catalog([str(dlg.saved)])
             a[m.addAction("✨ Ritocca…")] = _edit
             a[m.addAction("📂 Mostra nella cartella")] = lambda: open_in_explorer(self.db.val("SELECT path FROM photos WHERE id=?", (ids[0],)))
+        vids = [i for i in ids if self.db.val("SELECT is_video FROM photos WHERE id=?", (i,))]
+        if vids:
+            a[m.addAction(f"🎞 Estrai i fotogrammi migliori come foto ({len(vids)} video)")] = lambda: self.extract_frames(vids)
         a[m.addAction("📝 Scrivi file XMP (etichette per altri programmi)")] = lambda: self.write_xmp(ids)
         m.addSeparator()
         a[m.addAction("🗑 Sposta nel Cestino")] = lambda: self.trash_photos(ids, self) and self.reload()
@@ -779,6 +792,34 @@ class MainWindow(QMainWindow):
         if self.db.getb("xmp_auto", False):
             ph = [r[0] for r in self.db.q(f"SELECT DISTINCT photo_id FROM faces WHERE id IN ({','.join(map(str, face_ids))})")]
             self.write_xmp(ph, quiet=True)
+
+    def extract_frames(self, vids):
+        n, ok = QInputDialog.getInt(self, "Fotogrammi dai video",
+                                    "Quanti fotogrammi salvare per ogni video?\n"
+                                    "Verranno scelti i più nitidi e salvati come foto in una cartella accanto al video.",
+                                    5, 1, 30)
+        if not ok:
+            return
+        from ..core import video as vd
+
+        def job(w):
+            db = DB()
+            out = []
+            for k, pid in enumerate(vids, 1):
+                if w.is_cancelled():
+                    break
+                r = db.one("SELECT path, taken FROM photos WHERE id=?", (pid,))
+                w.progress.emit(f"Estraggo i fotogrammi dal video {k} di {len(vids)}…", k, len(vids))
+                out += vd.extract_best_frames(r["path"], r["taken"] or "", n=n)
+            return out
+
+        def done(files):
+            if files:
+                self.add_files_to_catalog([str(f) for f in files])
+                self._done_open(f"Salvati {len(files)} fotogrammi come foto.\nLi trovi anche nel catalogo.", str(Path(files[0]).parent))
+            else:
+                info(self, "Fotogrammi", "Non ho trovato fotogrammi abbastanza nitidi.")
+        self.run_task(job, "Estraggo i fotogrammi migliori…", done)
 
     def write_xmp(self, ids, quiet=False):
         n = 0

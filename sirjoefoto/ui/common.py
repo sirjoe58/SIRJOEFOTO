@@ -78,7 +78,15 @@ def face_thumb(db, face_id, size=128) -> QPixmap:
             return QPixmap()
         try:
             from ..core.metadata import open_image
-            im = open_image(r["path"])
+            if r["is_video"]:
+                from PIL import Image
+                from ..core.video import frame_at
+                rgb = frame_at(r["path"], r["t"] or 0)
+                if rgb is None:
+                    return QPixmap()
+                im = Image.fromarray(rgb)
+            else:
+                im = open_image(r["path"])
             W, H = im.size
             cx, cy = (r["x"] + r["w"] / 2) * W, (r["y"] + r["h"] / 2) * H
             s = max(r["w"] * W, r["h"] * H) * 1.6

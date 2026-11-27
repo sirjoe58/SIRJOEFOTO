@@ -2,11 +2,19 @@
 from pathlib import Path
 
 from PIL import Image
-from PySide6.QtCore import Qt, QRectF, QPointF, Signal, QRect
+from PySide6.QtCore import Qt, QRectF, QPointF, Signal, QRect, QUrl, QSize
 from PySide6.QtGui import QPixmap, QImage, QPainter, QPen, QColor, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QDialog, QWidget, QHBoxLayout, QVBoxLayout, QLabel, QPushButton, QScrollArea,
                                QFrame, QCheckBox, QSlider, QGridLayout, QInputDialog, QMenu, QComboBox,
-                               QSizePolicy, QListWidget, QListWidgetItem, QToolButton)
+                               QSizePolicy, QListWidget, QListWidgetItem, QToolButton, QStackedWidget)
+from PySide6.QtGui import QIcon
+
+try:
+    from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
+    from PySide6.QtMultimediaWidgets import QVideoWidget
+    HAS_MEDIA = True
+except Exception:  # pragma: no cover
+    HAS_MEDIA = False
 
 from ..core import tools
 from ..core.metadata import open_image
@@ -137,7 +145,42 @@ class Viewer(QDialog):
         left = QVBoxLayout()
         self.view = ImageView()
         self.view.faceClicked.connect(self.face_menu)
-        left.addWidget(self.view, 1)
+        self.stage = QStackedWidget()
+        self.stage.addWidget(self.view)
+        self.player = None
+        if HAS_MEDIA:
+            vbox = QWidget()
+            vl = QVBoxLayout(vbox)
+            vl.setContentsMargins(0, 0, 0, 0)
+            self.vw = QVideoWidget()
+            self.vw.setStyleSheet("background:#111")
+            vl.addWidget(self.vw, 1)
+            ctr = QHBoxLayout()
+            ctr.setContentsMargins(8, 4, 8, 0)
+            self.btn_pp = QPushButton("⏸")
+            self.btn_pp.setFixedWidth(48)
+            self.btn_pp.clicked.connect(self._toggle_play)
+            ctr.addWidget(self.btn_pp)
+            self.pos_slider = QSlider(Qt.Horizontal)
+            self.pos_slider.sliderMoved.connect(lambda v: self.player.setPosition(v))
+            ctr.addWidget(self.pos_slider, 1)
+            self.lbl_time = QLabel("0:00 / 0:00")
+            ctr.addWidget(self.lbl_time)
+            b_frame = QPushButton("📸 Salva questo fotogramma")
+            b_frame.setToolTip("Salva l'immagine che vedi ora come foto, accanto al video")
+            b_frame.clicked.connect(self._save_frame)
+            ctr.addWidget(b_frame)
+            vl.addLayout(ctr)
+            self.stage.addWidget(vbox)
+            self.player = QMediaPlayer(self)
+            self.audio = QAudioOutput(self)
+            self.player.setAudioOutput(self.audio)
+            self.player.setVideoOutput(self.vw)
+            self.player.positionChanged.connect(self._pos)
+            self.player.durationChanged.connect(lambda d: self.pos_slider.setRange(0, d))
+            self.player.playbackStateChanged.connect(
+                lambda st: self.btn_pp.setText("⏸" if st == QMediaPlayer.PlayingState else "▶"))
+        left.addWidget(self.stage, 1)
         bar = QHBoxLayout()
         bar.setContentsMargins(8, 4, 8, 8)
         def btn(t, fn, tip=""):
@@ -153,7 +196,7 @@ class Viewer(QDialog):
         self.cb_faces.setChecked(True)
         self.cb_faces.toggled.connect(self._toggle_faces)
         bar.addWidget(self.cb_faces)
-        self.btn_play = btn("▶ Riproduci video", self.play)
+        self.btn_play = btn("🎬 Apri con il lettore di Windows", self.play)
         btn("✏ Ritocca", self.edit)
         btn("🖨 Stampa", lambda: main.print_photos([self.pid]))
         btn("📤 Esporta", lambda: main.export_photos([self.pid]))
@@ -170,6 +213,16 @@ class Viewer(QDialog):
         self.lbl_info.setWordWrap(True)
         self.lbl_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
         sl.addWidget(self.lbl_info)
+        self.lbl_people = QLabel("<b>Persone nel video</b> (clic per dare il nome)")
+        sl.addWidget(self.lbl_people)
+        self.people_list = QListWidget()
+        self.people_list.setViewMode(QListWidget.IconMode)
+        self.people_list.setIconSize(QSize(64, 64))
+        self.people_list.setGridSize(QSize(84, 96))
+        self.people_list.setMaximumHeight(110)
+        self.people_list.setMovement(QListWidget.Static)
+        self.people_list.itemClicked.connect(lambda it: self.face_menu(it.data(Qt.UserRole), self.cursor().pos()))
+        sl.addWidget(self.people_list)
         b_place = QPushButton("📍 Cambia luogo")
         b_place.clicked.connect(lambda: (main.set_place([self.pid]), self.load()))
         sl.addWidget(b_place)
@@ -206,6 +259,17 @@ class Viewer(QDialog):
         self.path = d.get("path", "")
         self.is_video = bool(d.get("is_video"))
         self.btn_play.setVisible(self.is_video)
+        self.lbl_people.setVisible(self.is_video)
+        self.cb_faces.setVisible(not self.is_video)
+        self.people_list.setVisible(self.is_video)
+        if self.player:
+            self.player.stop()
+        if self.is_video and self.player:
+            self.stage.setCurrentIndex(1)
+            self.player.setSource(QUrl.fromLocalFile(self.path))
+            self.player.play()
+        else:
+            self.stage.setCurrentIndex(0)
         try:
             if self.is_video:
                 from ..core.metadata import video_frame
@@ -220,7 +284,7 @@ class Viewer(QDialog):
         faces = [dict(r) | {"name": r["name"]} for r in self.db.q(
             "SELECT f.id, f.x, f.y, f.w, f.h, pe.name FROM faces f LEFT JOIN persons pe ON pe.id=f.person_id "
             "WHERE f.photo_id=? AND f.ignored=0", (self.pid,))]
-        self.view.set_pixmap(pm, faces)
+        self.view.set_pixmap(pm, [] if self.is_video else faces)
         self.setWindowTitle(f"{d.get('filename', '')}  ({self.idx + 1} di {len(self.ids)})")
         q = d.get("quality")
         rows = [f"<p style='font-size:13pt'><b>{d.get('filename', '')}</b></p>"]
@@ -243,6 +307,12 @@ class Viewer(QDialog):
             if d.get("smile") is not None and d.get("face_count"):
                 det.append(f"sorrisi {d['smile'] * 100:.0f}")
             rows.append("<span style='color:gray;font-size:9pt'>" + ", ".join(det) + "</span>")
+        if self.is_video:
+            from ..core.video import fmt_duration
+            v = f"🎬 Durata {fmt_duration(d.get('duration'))}"
+            if d.get("shake") is not None:
+                v += f" · stabilità {100 - d['shake'] * 100:.0f}/100"
+            rows.append(v)
         if d.get("camera"):
             rows.append(f"📷 {d['camera']}")
         if d.get("width"):
@@ -265,6 +335,13 @@ class Viewer(QDialog):
             if it.checkState() == Qt.Checked:
                 self.genre_list.insertItem(0, self.genre_list.takeItem(i))
         self.genre_list.blockSignals(False)
+        self.people_list.clear()
+        if self.is_video:
+            from .common import face_thumb
+            for fc in faces:
+                it = QListWidgetItem(QIcon(face_thumb(self.db, fc["id"], 64)), fc["name"] or "Chi è?")
+                it.setData(Qt.UserRole, fc["id"])
+                self.people_list.addItem(it)
         albums = [r["name"] for r in self.db.q("SELECT a.name FROM album_photos ap JOIN albums a ON a.id=ap.album_id WHERE ap.photo_id=?", (self.pid,))]
         self.lbl_albums.setText(", ".join(albums) or "<i>nessuno</i>")
 
@@ -302,6 +379,41 @@ class Viewer(QDialog):
             self.db.ex("UPDATE faces SET ignored=1, person_id=NULL WHERE id=?", (face_id,))
         self.changed.emit()
         self.load()
+
+    def _toggle_play(self):
+        if not self.player:
+            return
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
+            self.player.pause()
+        else:
+            self.player.play()
+
+    def _pos(self, ms):
+        from ..core.video import fmt_duration
+        if not self.pos_slider.isSliderDown():
+            self.pos_slider.setValue(ms)
+        tot = self.player.duration()
+        self.lbl_time.setText(f"{fmt_duration(ms / 1000) or '0:00'} / {fmt_duration(tot / 1000) or '0:00'}")
+
+    def _save_frame(self):
+        from ..core.video import save_frame
+        t = self.player.position() / 1000 if self.player else 0
+        self.player.pause()
+        taken = self.db.val("SELECT taken FROM photos WHERE id=?", (self.pid,)) or ""
+        out = save_frame(self.path, t, taken)
+        if out:
+            self.main.add_files_to_catalog([str(out)])
+            info(self, "Fotogramma salvato", f"Salvato come foto:\n{out}")
+
+    def closeEvent(self, e):
+        if self.player:
+            self.player.stop()
+        super().closeEvent(e)
+
+    def done(self, r):
+        if self.player:
+            self.player.stop()
+        super().done(r)
 
     def prev(self):
         if self.idx > 0:
