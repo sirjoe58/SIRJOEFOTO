@@ -2,7 +2,8 @@ name: Build Windows
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+    paths-ignore: ["README.md"]
   workflow_dispatch:
 
 permissions:
@@ -27,7 +28,7 @@ jobs:
       - name: Versione
         shell: bash
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"; else V="1.0.0"; fi
+          V=$(python -c "import re;print(re.search(r'APP_VERSION = \"(.+?)\"', open('sirjoefoto/core/config.py').read()).group(1))")
           echo "APP_VERSION=$V" >> $GITHUB_ENV
 
       - name: Compila con PyInstaller
@@ -48,16 +49,17 @@ jobs:
             dist/SirJoeFoto-Portable-*.zip
 
       - name: Pubblica la release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ env.APP_VERSION }}
+          target_commitish: ${{ github.sha }}
+          make_latest: true
           name: SirJoe Foto ${{ env.APP_VERSION }}
           files: |
             dist/SirJoeFoto-Setup-*.exe
             dist/SirJoeFoto-Portable-*.zip
 
       - name: Tieni solo le ultime 2 release
-        if: startsWith(github.ref, 'refs/tags/v')
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

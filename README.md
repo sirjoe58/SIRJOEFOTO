@@ -20,7 +20,7 @@ Catalogo fotografico per Windows con intelligenza artificiale **locale** (niente
 Le foto originali non vengono mai modificate.
 
 ## Compilazione
-Su GitHub: crea un tag `v1.0.0` → l'azione *Build Windows* produce `SirJoeFoto-Setup-x.y.z.exe` e la versione portatile.
+Su GitHub: a ogni aggiornamento del ramo main (versione in `sirjoefoto/core/config.py`) l'azione *Build Windows* produce `SirJoeFoto-Setup-x.y.z.exe` e la versione portatile.
 
 In locale (Windows, Python 3.11):
 ```
