@@ -19,7 +19,8 @@ from ..core import tools, pcsearch, onnx_util
 from ..core.genres import search_prompt
 from .common import (Worker, THUMBS, emoji_icon, ask, info, warn, open_in_explorer, open_file,
                      LIGHT_QSS, DARK_QSS)
-from .grid import PhotoGrid
+from .grid import PhotoBrowser, VIEW_MODES
+from .flow import FlowLayout, group
 from .people import PeoplePage
 from .mapview import MapPage
 from . import dialogs as D
@@ -42,6 +43,7 @@ class MainWindow(QMainWindow):
         onnx_util.set_gpu(self.db.getb("use_gpu", True))
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
         self.resize(1400, 880)
+        self.setMinimumSize(760, 520)
         self.view = ("all",)
         self.task = None
         self.queue = []
@@ -68,18 +70,18 @@ class MainWindow(QMainWindow):
             a.triggered.connect(fn)
             tb.addAction(a)
             return a
-        act("➕", "Aggiungi cartella", self.add_folder_dialog, "Aggiungi una cartella del PC o del NAS")
+        act("➕", "Aggiungi", self.add_folder_dialog, "Aggiungi una cartella del PC o del NAS")
         act("🔍", "Cerca nel PC", self.search_whole_pc, "Cerca automaticamente le foto su tutti i dischi del PC")
         act("📥", "Importa", self.import_dialog, "Importa da telefono, scheda SD, chiavetta o NAS")
         act("🔄", "Aggiorna", lambda: self.run_pipeline(), "Cerca foto nuove e completa l'analisi")
         tb.addSeparator()
         act("📤", "Esporta", lambda: self.export_photos(self.target_ids()))
         act("🖨", "Stampa", lambda: self.print_photos(self.target_ids()))
-        act("📖", "Fotolibro PDF", lambda: self.photobook(self.target_ids()))
-        act("🌐", "Galleria web", lambda: self.web_gallery(self.target_ids()))
+        act("📖", "Fotolibro", lambda: self.photobook(self.target_ids()))
+        act("🌐", "Galleria", lambda: self.web_gallery(self.target_ids()))
         act("▶", "Presentazione", lambda: self.slideshow(self.target_ids()))
         tb.addSeparator()
-        act("✨", "Album automatico", self.auto_album)
+        act("✨", "Album auto", self.auto_album)
         act("🏷", "Generi", lambda: D.GenresDialog(self).exec())
         act("✏", "Rinomina", lambda: self.rename(self.target_ids()))
         act("⚙", "Impostazioni", lambda: D.SettingsDialog(self).exec())
@@ -96,7 +98,7 @@ class MainWindow(QMainWindow):
         self.sidebar.setObjectName("sidebar")
         self.sidebar.setHeaderHidden(True)
         self.sidebar.setIndentation(14)
-        self.sidebar.setMinimumWidth(230)
+        self.sidebar.setMinimumWidth(180)
         self.sidebar.itemClicked.connect(self._side_clicked)
         self.sidebar.setContextMenuPolicy(Qt.CustomContextMenu)
         self.sidebar.customContextMenuRequested.connect(self._side_menu)
@@ -118,18 +120,20 @@ class MainWindow(QMainWindow):
         r1 = QHBoxLayout()
         self.title = QLabel("Tutte le foto")
         self.title.setObjectName("title")
-        r1.addWidget(self.title)
-        r1.addStretch()
+        self.title.setMinimumWidth(120)
+        r1.addWidget(self.title, 1)
         self.search = QLineEdit()
         self.search.setPlaceholderText("🔎 Cerca a parole: es. «bambini in spiaggia al tramonto», un nome, un luogo…")
-        self.search.setMinimumWidth(420)
+        self.search.setMinimumWidth(200)
+        self.search.setMaximumWidth(560)
         self.search.returnPressed.connect(self.do_search)
         r1.addWidget(self.search)
         b = QPushButton("Cerca")
         b.clicked.connect(self.do_search)
         r1.addWidget(b)
         fl.addLayout(r1)
-        r2 = QHBoxLayout()
+        filt = QWidget()
+        r2 = FlowLayout(filt)
         self.f_person = QComboBox()
         self.f_place = QComboBox()
         self.f_genre = QComboBox()
@@ -140,11 +144,13 @@ class MainWindow(QMainWindow):
         self.f_sort.addItems(["Più recenti", "Più vecchie", "Qualità migliore", "Nome file", "Video più lunghi"])
         self.f_best = QCheckBox("⭐ Solo migliori")
         self.f_nodup = QCheckBox("Nascondi doppioni")
+        for w in (self.f_person, self.f_place, self.f_genre):
+            w.setMaximumWidth(220)
+            w.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            w.setMinimumContentsLength(10)
         for lbl, w in (("Persona", self.f_person), ("Luogo", self.f_place), ("Genere", self.f_genre),
                        ("Anno", self.f_year), ("", self.f_type), ("Ordina", self.f_sort)):
-            if lbl:
-                r2.addWidget(QLabel(lbl))
-            r2.addWidget(w)
+            r2.addWidget(group(QLabel(lbl), w) if lbl else w)
             w.currentIndexChanged.connect(self.reload)
         r2.addWidget(self.f_best)
         r2.addWidget(self.f_nodup)
@@ -153,14 +159,17 @@ class MainWindow(QMainWindow):
         br = QPushButton("Azzera filtri")
         br.clicked.connect(self.reset_filters)
         r2.addWidget(br)
-        r2.addStretch()
-        fl.addLayout(r2)
-        self.actionbar = QHBoxLayout()
+        fl.addWidget(filt)
+        acts = QWidget()
+        self.actionbar = FlowLayout(acts)
         self.lbl_count = QLabel()
         self.lbl_count.setObjectName("hint")
-        self.actionbar.addWidget(self.lbl_count)
-        self.actionbar.addStretch()
-        self.btn_sel_props = QPushButton("✔ Seleziona tutte le proposte da eliminare")
+        self.lbl_count.setWordWrap(True)
+        self.cb_view = QComboBox()
+        self.cb_view.addItems([m[0] for m in VIEW_MODES])
+        self.cb_view.setToolTip("Scegli come vedere le foto: icone di varie grandezze, striscia orizzontale o elenco")
+        self.actionbar.addWidget(group(QLabel("👁 Vista:"), self.cb_view))
+        self.btn_sel_props = QPushButton("✔ Riseleziona tutte le proposte")
         self.btn_sel_props.setObjectName("primary")
         self.btn_sel_props.clicked.connect(self.select_proposals)
         self.btn_sel_all = QPushButton("☑ Seleziona tutto")
@@ -177,12 +186,12 @@ class MainWindow(QMainWindow):
         self.btn_trash_all.clicked.connect(self.trash_selected)
         for b in (self.btn_sel_props, self.btn_sel_all, self.btn_desel, self.btn_album_sel, self.btn_trash_all):
             self.actionbar.addWidget(b)
-        fl.addLayout(self.actionbar)
+        fl.addWidget(acts)
+        fl.addWidget(self.lbl_count)
         v.addWidget(fb)
-        self.grid = PhotoGrid(self.db)
+        self.grid = PhotoBrowser(self.db)
         self.grid.openPhoto.connect(self.open_viewer)
-        self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.grid.customContextMenuRequested.connect(self._grid_menu)
+        self.grid.contextMenu.connect(self._grid_menu)
         self.grid.selectionModel().selectionChanged.connect(self._sel_changed)
         self.grid.deletePressed.connect(self.trash_selected)
         v.addWidget(self.grid, 1)
@@ -209,18 +218,37 @@ class MainWindow(QMainWindow):
         self.btn_stop.setVisible(False)
         self.btn_stop.clicked.connect(self.stop_task)
         sb.addPermanentWidget(self.btn_stop)
-        sb.addPermanentWidget(QLabel("Miniature:"))
-        sl = QSlider(Qt.Horizontal)
-        sl.setRange(110, 360)
-        sl.setValue(180)
-        sl.setFixedWidth(130)
-        sl.valueChanged.connect(self.grid.set_thumb_size)
-        sb.addPermanentWidget(sl)
+        sb.addPermanentWidget(QLabel("Grandezza:"))
+        self.size_slider = QSlider(Qt.Horizontal)
+        self.size_slider.setRange(60, 360)
+        self.size_slider.setFixedWidth(130)
+        self.size_slider.setToolTip("Grandezza delle anteprime")
+        self.size_slider.valueChanged.connect(self._size_changed)
+        sb.addPermanentWidget(self.size_slider)
+        self.cb_view.currentIndexChanged.connect(self._view_mode_changed)
+        try:
+            self.cb_view.setCurrentIndex(int(self.db.getf("view_mode", 2)))
+        except Exception:
+            pass
+        self._view_mode_changed(self.cb_view.currentIndex())
 
         sc = QAction(self)
         sc.setShortcut(QKeySequence.Find)
         sc.triggered.connect(lambda: self.search.setFocus())
         self.addAction(sc)
+
+    def _view_mode_changed(self, i):
+        name, mode, size = VIEW_MODES[i]
+        self.db.set("view_mode", i)
+        if mode != "list":
+            self.size_slider.blockSignals(True)
+            self.size_slider.setValue(size)
+            self.size_slider.blockSignals(False)
+        self.size_slider.setEnabled(mode != "list")
+        self.grid.set_mode(mode, size)
+
+    def _size_changed(self, v):
+        self.grid.set_thumb_size(v)
 
     def apply_theme(self):
         app = QApplication.instance()
@@ -248,7 +276,7 @@ class MainWindow(QMainWindow):
             parent.addChild(it)
             return it
         top("Tutte le foto", ("all",), cnt("SELECT COUNT(*) FROM photos WHERE missing=0"), "📷")
-        top("Migliori per album", ("best",), cnt("SELECT COUNT(*) FROM photos WHERE missing=0 AND best=1"), "⭐")
+        top("Migliori", ("best",), cnt("SELECT COUNT(*) FROM photos WHERE missing=0 AND best=1"), "⭐")
         today = date.today()
         top("Accadde oggi", ("today",), cnt("SELECT COUNT(*) FROM photos WHERE missing=0 AND month=? AND day=? AND year<?",
                                             (today.month, today.day, today.year)), "🎂")
@@ -531,18 +559,23 @@ class MainWindow(QMainWindow):
                         rs.append("video molto mosso")
                     reasons[r["id"]] = ", ".join(rs)
         self.grid.model_.set_ids(ids, reasons)
+        if self.view[0] in ("dups", "discard"):
+            # le proposte da eliminare sono già selezionate: si possono togliere con un clic sul cerchio
+            self.select_proposals()
         self._sel_changed()
 
     def _sel_changed(self, *a):
         n = len(self.grid.model_.ids)
-        s = len(self.grid.selectionModel().selectedIndexes())
+        s = len(self.grid.selected_rows())
         txt = f"{n} elementi"
         if s:
             txt += f" · {s} selezionati"
         if self.view[0] == "dups":
-            txt += " · I doppioni sono uno accanto all'altro: verde = da tenere, rosso = doppione."
+            txt += (" · Verde = da tenere, rosso = doppione. I doppioni sono già selezionati: "
+                    "clic sul cerchio per togliere quelli da conservare, poi «Elimina selezionate».")
         elif self.view[0] == "discard":
-            txt += " · Proposte da eliminare (passa sopra una foto per vedere il motivo)."
+            txt += (" · Le proposte sono già selezionate (passa sopra per vedere il motivo): "
+                    "clic sul cerchio per togliere quelle da conservare.")
         elif not s:
             txt += " · Clic sul cerchio in alto a sinistra per selezionare più foto"
         self.lbl_count.setText(txt)
@@ -551,15 +584,10 @@ class MainWindow(QMainWindow):
             b.setEnabled(bool(s))
 
     def select_proposals(self):
-        from PySide6.QtCore import QItemSelection, QItemSelectionModel
         m = self.grid.model_
-        sel = QItemSelection()
-        for row, pid in enumerate(m.ids):
-            meta = m.meta.get(pid)
-            if self.view[0] == "dups" and meta and meta["dup_best"]:
-                continue
-            sel.select(m.index(row), m.index(row))
-        self.grid.selectionModel().select(sel, QItemSelectionModel.ClearAndSelect)
+        rows = [row for row, pid in enumerate(m.ids)
+                if not (self.view[0] == "dups" and m.meta.get(pid) and m.meta[pid]["dup_best"])]
+        self.grid.select_rows(rows)
 
     def trash_selected(self):
         ids = self.grid.selected_ids()
@@ -651,13 +679,12 @@ class MainWindow(QMainWindow):
         return out
 
     # ================================================================== menu sulle foto
-    def _grid_menu(self, pos):
+    def _grid_menu(self, gpos, pid_under):
         ids = self.grid.selected_ids()
-        if not ids:
-            i = self.grid.indexAt(pos)
-            if not i.isValid():
+        if not ids or (pid_under is not None and pid_under not in ids):
+            if pid_under is None:
                 return
-            ids = [i.data(Qt.UserRole)]
+            ids = [pid_under]
         m = QMenu(self)
         a = {}
         a[m.addAction(f"🔍 Apri ({len(ids)} selezionate)" if len(ids) > 1 else "🔍 Apri")] = lambda: self.open_viewer(ids[0])
@@ -696,7 +723,7 @@ class MainWindow(QMainWindow):
         a[m.addAction("📝 Scrivi file XMP (etichette per altri programmi)")] = lambda: self.write_xmp(ids)
         m.addSeparator()
         a[m.addAction("🗑 Sposta nel Cestino")] = lambda: self.trash_photos(ids, self) and self.reload()
-        ch = m.exec(self.grid.viewport().mapToGlobal(pos))
+        ch = m.exec(gpos)
         if ch in a:
             a[ch]()
 

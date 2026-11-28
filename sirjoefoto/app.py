@@ -31,7 +31,7 @@ def main():
         app.setWindowIcon(QIcon(str(ico)))
     from sirjoefoto.ui.main_window import MainWindow
     w = MainWindow()
-    w.show()
+    w.showMaximized()
     sys.exit(app.exec())
 
 
