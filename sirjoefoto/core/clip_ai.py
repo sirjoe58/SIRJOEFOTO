@@ -1,5 +1,6 @@
 """CLIP locale (ONNX): generi automatici, ricerca a parole, valutazione estetica, sorrisi."""
 import json
+import re
 import threading
 
 import cv2
@@ -125,6 +126,22 @@ class ClipEngine:
                 self._text_cache[t] = v
         return np.stack([self._text_cache[t] for t in texts])
 
+    # ---------- generi ----------
+    def genre_vectors(self, prompts):
+        """Un vettore per genere: media delle sue frasi (separate da |) con più modelli di frase."""
+        from .genres import TEMPLATES
+        out = []
+        for pr in prompts:
+            phrases = [x.strip() for x in (pr or "").split("|") if x.strip()]
+            phrases = [re.sub(r"^(a photo of|a picture of)\s+", "", x, flags=re.I).rstrip(".") for x in phrases] or ["something"]
+            texts = [t.format(x) for x in phrases for t in TEMPLATES]
+            out.append(_norm(self.encode_text(texts).mean(0)))
+        return np.stack(out)
+
+    def background_vector(self):
+        from .genres import BACKGROUND
+        return _norm(self.encode_text(BACKGROUND).mean(0))
+
     # ---------- valutazioni ----------
     def aesthetic(self, emb):
         a = float(emb @ self.aes_pos) * 100
@@ -138,17 +155,29 @@ class ClipEngine:
         return float(1 / (1 + np.exp(-(a - b) / 2)))
 
 
-def classify(emb_matrix, genre_vecs, top=3, min_prob=0.18):
-    """Zero-shot multi-genere: softmax sui generi, restituisce [(indice, prob)] per foto."""
-    logits = emb_matrix @ genre_vecs.T * 100
+def classify(emb_matrix, genre_vecs, names=None, bg_vec=None, top=2):
+    """Generi per ogni foto: [(indice, probabilità)].
+    Confronta i generi tra loro e con un «sfondo» generico: se la foto non somiglia
+    chiaramente a nessun genere non ne riceve; al massimo 2 generi per foto."""
+    from .genres import STRICT, FIRST_MIN, SECOND_MIN
+    V = genre_vecs if bg_vec is None else np.vstack([genre_vecs, bg_vec[None]])
+    logits = emb_matrix @ V.T * 100
     logits -= logits.max(1, keepdims=True)
     p = np.exp(logits)
     p /= p.sum(1, keepdims=True)
+    ng = len(genre_vecs)
     res = []
     for row in p:
-        order = np.argsort(-row)[:top]
-        sel = [(int(i), float(row[i])) for i in order if row[i] >= min_prob]
-        if not sel:
-            sel = [(int(order[0]), float(row[order[0]]))] if row[order[0]] >= min_prob * 0.6 else []
+        order = np.argsort(-row)
+        sel = []
+        for k in order[:top]:
+            if k >= ng:
+                break  # vince lo sfondo: nessun altro genere
+            name = names[k] if names else ""
+            need = max(FIRST_MIN if not sel else SECOND_MIN, STRICT.get(name, 0))
+            if row[k] >= need and (not sel or row[k] >= 0.5 * row[order[0]]):
+                sel.append((int(k), float(row[k])))
+            else:
+                break
         res.append(sel)
     return res
