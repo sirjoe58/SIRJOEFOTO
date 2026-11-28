@@ -11,7 +11,7 @@ import numpy as np
 from .config import ALL_EXT, VIDEO_EXT, data_dir
 from .db import DB, ST_META, ST_FACES, ST_CLIP
 from . import metadata as md
-from .genres import DEFAULT_GENRES
+from .genres import DEFAULT_GENRES, GENRES_VERSION, PERSON_GENRES
 
 MONTHS = ["", "gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"]
 SKIP_DIRS = {"$recycle.bin", "system volume information", ".thumbnails", "@eadir", ".trash", "thumbs", ".git"}
@@ -20,6 +20,7 @@ SKIP_DIRS = {"$recycle.bin", "system volume information", ".thumbnails", "@eadir
 def ensure_genres(db: DB):
     if db.val("SELECT COUNT(*) FROM genres") == 0:
         db.exmany("INSERT OR IGNORE INTO genres(name,prompt,builtin) VALUES(?,?,1)", DEFAULT_GENRES)
+        db.set("genres_v", GENRES_VERSION)
 
 
 class Pipeline:
@@ -105,11 +106,12 @@ class Pipeline:
         want = ST_META | (ST_FACES if faces else 0) | (ST_CLIP if clip else 0)
         rows = db.q("SELECT id, path, stage, is_video FROM photos WHERE missing=0 AND (stage & ?) != ? ORDER BY taken DESC, id",
                     (want, want))
+        if clip and db.get("genres_v") != str(GENRES_VERSION):
+            self.upgrade_genres()
         total = len(rows)
         if not total:
             return 0
-        genres = db.q("SELECT id, name, prompt FROM genres WHERE enabled=1")
-        gvecs = clip.encode_text([g["prompt"] or g["name"] for g in genres]) if clip and genres else None
+        genres, gvecs = self._genre_model(clip)
         t0 = time.time()
         for i, r in enumerate(rows):
             if self.cancelled():
@@ -188,7 +190,7 @@ class Pipeline:
             db.ex("UPDATE photos SET clip=?, aesthetic=?, stage=stage|4 WHERE id=?", (mean.astype(np.float16).tobytes(), aes, pid))
             if gvecs is not None:
                 from .clip_ai import classify
-                sel = classify(mean[None], gvecs)[0]
+                sel = classify(mean[None], *gvecs)[0]
                 db.ex("DELETE FROM photo_genres WHERE photo_id=? AND manual=0", (pid,))
                 db.exmany("INSERT OR IGNORE INTO photo_genres(photo_id,genre_id,score) VALUES(?,?,?)",
                           [(pid, genres[gi]["id"], p) for gi, p in sel])
@@ -262,29 +264,79 @@ class Pipeline:
             db.ex("UPDATE photos SET clip=?, aesthetic=?, stage=stage|4 WHERE id=?", (emb.astype(np.float16).tobytes(), aes, pid))
             if gvecs is not None:
                 from .clip_ai import classify
-                sel = classify(emb[None], gvecs)[0]
+                sel = classify(emb[None], *gvecs)[0]
                 db.ex("DELETE FROM photo_genres WHERE photo_id=? AND manual=0", (pid,))
                 db.exmany("INSERT OR IGNORE INTO photo_genres(photo_id,genre_id,score) VALUES(?,?,?)",
                           [(pid, genres[gi]["id"], p) for gi, p in sel])
 
     # ------------------------------------------------------------------ dopo l'analisi
+    def _genre_model(self, clip):
+        """Generi da riconoscere dall'aspetto (esclusi quelli decisi dai volti)."""
+        genres = [g for g in self.db.q("SELECT id, name, prompt FROM genres WHERE enabled=1")
+                  if g["name"] not in PERSON_GENRES]
+        if not clip or not genres:
+            return genres, None
+        vecs = clip.genre_vectors([g["prompt"] or g["name"] for g in genres])
+        return genres, (vecs, [g["name"] for g in genres], clip.background_vector())
+
+    def upgrade_genres(self):
+        """Versione 1.2: nuove frasi per i generi predefiniti e nuova classificazione di tutte le foto."""
+        db = self.db
+        for name, prompt in DEFAULT_GENRES:
+            db.ex("UPDATE genres SET prompt=? WHERE name=? AND builtin=1", (prompt, name))
+        self.progress("Riclassifico i generi con il nuovo metodo più preciso…", 0, 0)
+        self.reclassify_genres()
+        self.face_genres()
+        db.set("genres_v", GENRES_VERSION)
+
+    def face_genres(self):
+        """Ritratto, Selfie e Gruppo di persone decisi dai volti trovati."""
+        db = self.db
+        g = {r["name"]: r["id"] for r in db.q("SELECT id, name FROM genres WHERE enabled=1")}
+        gids = [g[n] for n in PERSON_GENRES if n in g]
+        if not gids:
+            return
+        db.ex(f"DELETE FROM photo_genres WHERE manual=0 AND genre_id IN ({','.join(map(str, gids))})")
+        sv = None
+        if "Selfie" in g:
+            _, clip = self._engines()
+            if clip:
+                d = dict(DEFAULT_GENRES)
+                sv = clip.genre_vectors([d["Selfie"], d["Ritratto"]])
+        rows = db.q("SELECT f.photo_id, COUNT(*) n, MAX(f.w*f.h) big, p.clip FROM faces f JOIN photos p ON p.id=f.photo_id "
+                    "WHERE f.ignored=0 AND f.w*f.h>=0.0015 AND p.missing=0 GROUP BY f.photo_id")
+        ins = []
+        for r in rows:
+            n, big = r["n"], r["big"] or 0
+            if n >= 3 and "Gruppo di persone" in g:
+                ins.append((r["photo_id"], g["Gruppo di persone"], 1.0))
+            elif 1 <= n <= 2 and big >= 0.02:
+                selfie = False
+                if sv is not None and big >= 0.06 and r["clip"] is not None:
+                    e = np.frombuffer(r["clip"], dtype=np.float16).astype(np.float32)
+                    if e.shape[0] == sv.shape[1]:
+                        selfie = float(e @ sv[0]) > float(e @ sv[1]) + 0.01
+                name = "Selfie" if selfie else "Ritratto"
+                if name in g:
+                    ins.append((r["photo_id"], g[name], 1.0))
+        db.exmany("INSERT OR IGNORE INTO photo_genres(photo_id,genre_id,score,manual) VALUES(?,?,?,0)", ins)
+
     def reclassify_genres(self):
         """Ricalcola i generi automatici per tutte le foto (dopo aver aggiunto un genere)."""
         _, clip = self._engines()
         if not clip:
             return
         from .clip_ai import classify
-        genres = self.db.q("SELECT id, name, prompt FROM genres WHERE enabled=1")
-        if not genres:
+        genres, gvecs = self._genre_model(clip)
+        if gvecs is None:
             return
-        gvecs = clip.encode_text([g["prompt"] or g["name"] for g in genres])
         rows = self.db.q("SELECT id, clip FROM photos WHERE clip IS NOT NULL AND missing=0")
         self.db.ex("DELETE FROM photo_genres WHERE manual=0")
         B = 2000
         for s in range(0, len(rows), B):
             chunk = rows[s:s + B]
             M = np.stack([np.frombuffer(r["clip"], dtype=np.float16).astype(np.float32) for r in chunk])
-            res = classify(M, gvecs)
+            res = classify(M, *gvecs)
             ins = [(r["id"], genres[gi]["id"], p) for r, sel in zip(chunk, res) for gi, p in sel]
             self.db.exmany("INSERT OR IGNORE INTO photo_genres(photo_id,genre_id,score) VALUES(?,?,?)", ins)
 
@@ -355,10 +407,14 @@ class Pipeline:
         db.exmany("UPDATE faces SET person_id=?, cluster=? WHERE id=?", upd)
 
     def find_duplicates(self):
+        """Trova copie identiche e foto quasi uguali in TUTTO il catalogo,
+        anche se hanno nomi, cartelle, date o dimensioni diverse."""
         db = self.db
-        self.progress("Cerco foto doppie e quasi uguali…", 0, 0)
-        rows = db.q("SELECT id, sha1, phash, taken, quality, is_video, duration FROM photos WHERE missing=0 AND phash IS NOT NULL ORDER BY taken")
-        parent = {r["id"]: r["id"] for r in rows}
+        self.progress("Cerco foto doppie e quasi uguali in tutto il catalogo…", 0, 0)
+        rows = db.q("SELECT id, sha1, phash, taken, quality, is_video, duration, width, height, sharp, clip "
+                    "FROM photos WHERE missing=0 AND phash IS NOT NULL ORDER BY taken")
+        n = len(rows)
+        parent = list(range(n))
 
         def find(a):
             while parent[a] != a:
@@ -369,47 +425,80 @@ class Pipeline:
         def union(a, b):
             ra, rb = find(a), find(b)
             if ra != rb:
-                parent[rb] = ra
+                parent[max(ra, rb)] = min(ra, rb)
+        if n < 2:
+            db.exmany("UPDATE photos SET dup_group=NULL, dup_best=1 WHERE id=?", [(r["id"],) for r in rows])
+            return
+        # 1) copie identiche byte per byte
         by_sha = defaultdict(list)
-        for r in rows:
+        for k, r in enumerate(rows):
             if r["sha1"]:
-                by_sha[r["sha1"]].append(r["id"])
-        for ids in by_sha.values():
-            for x in ids[1:]:
-                union(ids[0], x)
-        th = int(db.getf("dup_threshold", 8))
-        times = [datetime.strptime(r["taken"], "%Y-%m-%d %H:%M:%S").timestamp() if r["taken"] else 0 for r in rows]
-        hashes = [int(r["phash"], 16) for r in rows]
-        n = len(rows)
-        for i in range(n):
-            j = i + 1
-            while j < n and times[j] - times[i] <= 600:  # scatti entro 10 minuti
-                if bin(hashes[i] ^ hashes[j]).count("1") <= th and _same_kind(rows[i], rows[j]):
-                    union(rows[i]["id"], rows[j]["id"])
-                j += 1
-        # stesse foto con date diverse (copie): impronta quasi identica
-        rows_by_id = {r["id"]: r for r in rows}
-        by_hash = defaultdict(list)
-        for r, hv in zip(rows, hashes):
-            by_hash[hv >> 40].append((r["id"], hv))
-        for lst in by_hash.values():
-            if len(lst) < 2 or len(lst) > 400:
-                continue
-            for a in range(len(lst)):
-                for b in range(a + 1, len(lst)):
-                    if bin(lst[a][1] ^ lst[b][1]).count("1") <= 3 and _same_kind(rows_by_id[lst[a][0]], rows_by_id[lst[b][0]]):
-                        union(lst[a][0], lst[b][0])
+                by_sha[r["sha1"]].append(k)
+        for ks in by_sha.values():
+            for x in ks[1:]:
+                union(ks[0], x)
+        th = int(db.getf("dup_threshold", 10))
+        times = np.array([datetime.strptime(r["taken"], "%Y-%m-%d %H:%M:%S").timestamp() if r["taken"] else 0 for r in rows])
+        H = np.array([int(r["phash"], 16) for r in rows], dtype=np.uint64)
+        B = np.unpackbits(H.view(np.uint8).reshape(-1, 8), axis=1).astype(np.float32)
+        pc = B.sum(1)
+        ar = np.array([(r["width"] or 1) / (r["height"] or 1) for r in rows], dtype=np.float32)
+        ar = np.where(ar < 1, 1 / np.maximum(ar, 1e-3), ar)  # stessa forma anche se ruotata
+        flat = np.array([(r["sharp"] is not None and r["sharp"] < 0.12) for r in rows])
+        E = None
+        has_clip = np.array([r["clip"] is not None for r in rows])
+        if has_clip.any():
+            E = np.zeros((n, 512), dtype=np.float32)
+            for k, r in enumerate(rows):
+                if r["clip"] is not None:
+                    v = np.frombuffer(r["clip"], dtype=np.float16).astype(np.float32)
+                    if v.shape[0] == 512:
+                        E[k] = v
+        step = 256
+        for i0 in range(0, n, step):
+            if self.cancelled():
+                return
+            i1 = min(n, i0 + step)
+            D = pc[i0:i1, None] + pc[None, :] - 2 * (B[i0:i1] @ B.T)
+            ii, jj = np.nonzero(D <= th)
+            for a, b in zip(ii + i0, jj):
+                if b <= a or flat[a] or flat[b]:
+                    continue
+                ra, rb = rows[a], rows[b]
+                if not _same_kind(ra, rb) or abs(ar[a] - ar[b]) > 0.04 * ar[a]:
+                    continue
+                ham = D[a - i0, b]
+                if E is not None and has_clip[a] and has_clip[b]:
+                    sim = float(E[a] @ E[b])
+                    ok = (ham <= 4 and sim >= 0.90) or sim >= 0.95
+                else:
+                    ok = ham <= 4 or abs(times[a] - times[b]) <= 600
+                if ok:
+                    union(a, b)
+        # 2) raffiche: scatti vicini nel tempo quasi identici anche se il soggetto si è mosso
+        if E is not None:
+            for a in range(n):
+                b = a + 1
+                while b < n and times[b] - times[a] <= 120:
+                    if has_clip[a] and has_clip[b] and _same_kind(rows[a], rows[b]) and float(E[a] @ E[b]) >= 0.97:
+                        union(a, b)
+                    b += 1
         groups = defaultdict(list)
-        for r in rows:
-            groups[find(r["id"])].append(r)
+        for k in range(n):
+            groups[find(k)].append(k)
         upd = []
         for g, mem in groups.items():
             if len(mem) == 1:
-                upd.append((None, 1, mem[0]["id"]))
+                upd.append((None, 1, rows[mem[0]]["id"]))
                 continue
-            best = max(mem, key=lambda r: r["quality"] or 0)
-            for r in mem:
-                upd.append((g, int(r["id"] == best["id"]), r["id"]))
+            # la migliore: buona qualità ma soprattutto a piena risoluzione (non la copia ridotta di WhatsApp)
+            maxpx = max((rows[k]["width"] or 0) * (rows[k]["height"] or 0) for k in mem) or 1
+            best = max(mem, key=lambda k: ((rows[k]["quality"] or 0)
+                                           - 25 * (1 - ((rows[k]["width"] or 0) * (rows[k]["height"] or 0)) / maxpx),
+                                           rows[k]["width"] or 0))
+            gid = rows[min(mem)]["id"]
+            for k in mem:
+                upd.append((gid, int(k == best), rows[k]["id"]))
         db.exmany("UPDATE photos SET dup_group=?, dup_best=? WHERE id=?", upd)
 
     def compute_quality(self):
@@ -478,7 +567,7 @@ class Pipeline:
         db.exmany("UPDATE photos SET event_id=? WHERE id=?", upd)
 
     def postprocess(self):
-        for step in (self.assign_places, self.cluster_faces, self.compute_quality,
+        for step in (self.assign_places, self.cluster_faces, self.face_genres, self.compute_quality,
                      self.find_duplicates, self.mark_best, self.build_events):
             if self.cancelled():
                 return

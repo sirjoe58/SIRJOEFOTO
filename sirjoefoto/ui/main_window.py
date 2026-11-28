@@ -24,6 +24,12 @@ from .people import PeoplePage
 from .mapview import MapPage
 from . import dialogs as D
 
+# foto e video di scarsa qualità proposti per l'eliminazione
+DISCARD_SQL = ("(p_sharp<0.32 OR p_exposure<0.25 OR (p_face_count>0 AND p_eyes<0.25) "
+               "OR (p_is_video=1 AND (p_duration<2 OR p_shake>0.6)))")
+DISCARD_SQL_P = DISCARD_SQL.replace("p_", "p.")
+DISCARD_SQL = DISCARD_SQL.replace("p_", "")
+
 MESI = ["", "Gennaio", "Febbraio", "Marzo", "Aprile", "Maggio", "Giugno", "Luglio", "Agosto",
         "Settembre", "Ottobre", "Novembre", "Dicembre"]
 
@@ -154,12 +160,23 @@ class MainWindow(QMainWindow):
         self.lbl_count.setObjectName("hint")
         self.actionbar.addWidget(self.lbl_count)
         self.actionbar.addStretch()
-        self.btn_trash_all = QPushButton("🗑 Sposta nel Cestino le foto selezionate")
-        self.btn_trash_all.clicked.connect(lambda: self.trash_photos(self.grid.selected_ids(), self) and self.reload())
-        self.btn_sel_all = QPushButton("Seleziona tutte")
+        self.btn_sel_props = QPushButton("✔ Seleziona tutte le proposte da eliminare")
+        self.btn_sel_props.setObjectName("primary")
+        self.btn_sel_props.clicked.connect(self.select_proposals)
+        self.btn_sel_all = QPushButton("☑ Seleziona tutto")
+        self.btn_sel_all.setToolTip("Seleziona tutte le foto visibili (Ctrl+A)")
         self.btn_sel_all.clicked.connect(lambda: self.grid.selectAll())
-        self.actionbar.addWidget(self.btn_sel_all)
-        self.actionbar.addWidget(self.btn_trash_all)
+        self.btn_desel = QPushButton("☐ Deseleziona")
+        self.btn_desel.clicked.connect(lambda: self.grid.clearSelection())
+        self.btn_album_sel = QPushButton("📚 Aggiungi ad album")
+        self.btn_album_sel.clicked.connect(lambda: self.add_to_album_menu(self.grid.selected_ids(), self.btn_album_sel))
+        self.btn_trash_all = QPushButton("🗑 Elimina selezionate")
+        self.btn_trash_all.setToolTip("Sposta nel Cestino di Windows le foto selezionate (tasto Canc)")
+        self.btn_trash_all.setStyleSheet("QPushButton{background:#dc2626;color:white;border:none}"
+                                         "QPushButton:hover{background:#b91c1c}")
+        self.btn_trash_all.clicked.connect(self.trash_selected)
+        for b in (self.btn_sel_props, self.btn_sel_all, self.btn_desel, self.btn_album_sel, self.btn_trash_all):
+            self.actionbar.addWidget(b)
         fl.addLayout(self.actionbar)
         v.addWidget(fb)
         self.grid = PhotoGrid(self.db)
@@ -167,6 +184,7 @@ class MainWindow(QMainWindow):
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._grid_menu)
         self.grid.selectionModel().selectionChanged.connect(self._sel_changed)
+        self.grid.deletePressed.connect(self.trash_selected)
         v.addWidget(self.grid, 1)
         self.stack.addWidget(page)
 
@@ -235,7 +253,8 @@ class MainWindow(QMainWindow):
         top("Accadde oggi", ("today",), cnt("SELECT COUNT(*) FROM photos WHERE missing=0 AND month=? AND day=? AND year<?",
                                             (today.month, today.day, today.year)), "🎂")
         top("Video", ("video",), cnt("SELECT COUNT(*) FROM photos WHERE missing=0 AND is_video=1"), "🎬")
-        top("Doppioni e da scartare", ("dups",), None, "🧹")
+        top("Doppioni", ("dups",), cnt("SELECT COUNT(*) FROM photos WHERE missing=0 AND dup_best=0"), "🧹")
+        top("Da scartare", ("discard",), cnt("SELECT COUNT(*) FROM photos WHERE missing=0 AND dup_best=1 AND " + DISCARD_SQL), "🗑")
         top("Persone", ("people",), cnt("SELECT COUNT(*) FROM persons WHERE hidden=0"), "👤")
         it = top("Luoghi", ("places",), None, "📍")
         for r in db.q("SELECT pl.id, pl.name, COUNT(p.id) n FROM places pl JOIN photos p ON p.place_id=pl.id AND p.missing=0 "
@@ -249,6 +268,9 @@ class MainWindow(QMainWindow):
         for r in db.q("SELECT g.id, g.name, COUNT(pg.photo_id) n FROM genres g JOIN photo_genres pg ON pg.genre_id=g.id "
                       "JOIN photos p ON p.id=pg.photo_id AND p.missing=0 WHERE g.enabled=1 GROUP BY g.id ORDER BY g.name"):
             child(it, r["name"], ("genre", r["id"]), r["n"])
+        n_ng = cnt("SELECT COUNT(*) FROM photos p WHERE p.missing=0 AND p.id NOT IN (SELECT photo_id FROM photo_genres)")
+        if n_ng:
+            child(it, "Senza genere", ("nogenre",), n_ng)
         it = top("Eventi", ("events",), None, "🗓")
         for r in db.q("SELECT id, name, count FROM events WHERE count>=3 ORDER BY start DESC LIMIT 500"):
             child(it, r["name"], ("event", r["id"]), r["count"])
@@ -362,7 +384,7 @@ class MainWindow(QMainWindow):
         k = v[0]
         return {
             "all": "Tutte le foto", "best": "⭐ Migliori per album", "today": "🎂 Accadde oggi",
-            "video": "🎬 Video", "dups": "🧹 Doppioni e foto da scartare", "noplace": "Foto senza luogo",
+            "video": "🎬 Video", "dups": "🧹 Doppioni", "discard": "🗑 Foto e video da scartare", "noplace": "Foto senza luogo", "nogenre": "🏷 Foto senza genere (tasto destro → Aggiungi genere)",
             "person": lambda: "👤 " + (db.val("SELECT name FROM persons WHERE id=?", (v[1],), "")),
             "cluster": lambda: "👤 Persona da riconoscere",
             "place": lambda: "📍 " + db.val("SELECT name FROM places WHERE id=?", (v[1],), ""),
@@ -390,9 +412,8 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentWidget(self.stack.widget(0))
         t = self.view_title(v)
         self.title.setText(t() if callable(t) else t)
-        is_dups = v[0] == "dups"
-        self.btn_trash_all.setVisible(is_dups)
-        self.btn_sel_all.setVisible(is_dups)
+        self.btn_sel_props.setVisible(v[0] in ("dups", "discard"))
+        self.grid.show_dup_badges = v[0] == "dups"
         self.reload()
 
     def query_ids(self, v=None, with_filters=True):
@@ -409,11 +430,16 @@ class MainWindow(QMainWindow):
         elif k == "video":
             where.append("p.is_video=1")
         elif k == "dups":
-            where.append("(p.dup_best=0 OR p.sharp<0.32 OR p.exposure<0.25 OR (p.face_count>0 AND p.eyes<0.25) "
-                         "OR (p.is_video=1 AND (p.duration<2 OR p.shake>0.6)))")
-            order = "p.dup_group, p.taken"
+            # tutti i membri dei gruppi, uno accanto all'altro: prima quella da tenere
+            where.append("p.dup_group IN (SELECT dup_group FROM photos WHERE missing=0 AND dup_best=0 AND dup_group IS NOT NULL)")
+            order = "p.dup_group, p.dup_best DESC, p.taken"
+        elif k == "discard":
+            where.append("p.dup_best=1 AND " + DISCARD_SQL_P)
+            order = "p.quality ASC"
         elif k == "noplace":
             where.append("p.place_id IS NULL")
+        elif k == "nogenre":
+            where.append("p.id NOT IN (SELECT photo_id FROM photo_genres)")
         elif k == "person":
             where.append("p.id IN (SELECT photo_id FROM faces WHERE person_id=? AND ignored=0)")
             args.append(v[1])
@@ -460,7 +486,7 @@ class MainWindow(QMainWindow):
                 where.append("p.is_video=1")
             if self.f_best.isChecked():
                 where.append("p.best=1")
-            if self.f_nodup.isChecked() and k != "dups":
+            if self.f_nodup.isChecked() and k not in ("dups", "discard"):
                 where.append("p.dup_best=1")
         if order is None:
             order = {0: "p.taken DESC", 1: "p.taken ASC", 2: "p.quality DESC", 3: "p.filename",
@@ -479,10 +505,20 @@ class MainWindow(QMainWindow):
             ids = self.query_ids()
             reasons = {}
             if self.view[0] == "dups":
+                rows = self.db.q(f"SELECT id, dup_group, dup_best, sha1, width, height, path FROM photos WHERE id IN ({','.join(map(str, ids)) or '0'})")
+                keep = {r["dup_group"]: r for r in rows if r["dup_best"]}
+                for r in rows:
+                    k = keep.get(r["dup_group"])
+                    if r["dup_best"]:
+                        reasons[r["id"]] = "DA TENERE: è la versione migliore del gruppo"
+                    elif k is not None:
+                        what = "copia identica" if r["sha1"] == k["sha1"] else (
+                            "copia ridotta" if (r["width"] or 0) * (r["height"] or 0) < 0.8 * (k["width"] or 0) * (k["height"] or 0)
+                            else "quasi uguale")
+                        reasons[r["id"]] = f"DOPPIONE ({what}) di {Path(k['path']).name}"
+            elif self.view[0] == "discard":
                 for r in self.db.q(f"SELECT id, dup_best, sharp, exposure, eyes, face_count, is_video, duration, shake FROM photos WHERE id IN ({','.join(map(str, ids)) or '0'})"):
                     rs = []
-                    if not r["dup_best"]:
-                        rs.append("doppione (c'è una versione migliore)")
                     if r["sharp"] is not None and r["sharp"] < 0.32:
                         rs.append("sfocata o mossa")
                     if r["exposure"] is not None and r["exposure"] < 0.25:
@@ -504,8 +540,36 @@ class MainWindow(QMainWindow):
         if s:
             txt += f" · {s} selezionati"
         if self.view[0] == "dups":
-            txt += " · Proposte da eliminare (passa sopra una foto per vedere il motivo). Controlla e poi elimina."
+            txt += " · I doppioni sono uno accanto all'altro: verde = da tenere, rosso = doppione."
+        elif self.view[0] == "discard":
+            txt += " · Proposte da eliminare (passa sopra una foto per vedere il motivo)."
+        elif not s:
+            txt += " · Clic sul cerchio in alto a sinistra per selezionare più foto"
         self.lbl_count.setText(txt)
+        self.btn_trash_all.setText(f"🗑 Elimina selezionate ({s})" if s else "🗑 Elimina selezionate")
+        for b in (self.btn_desel, self.btn_album_sel, self.btn_trash_all):
+            b.setEnabled(bool(s))
+
+    def select_proposals(self):
+        from PySide6.QtCore import QItemSelection, QItemSelectionModel
+        m = self.grid.model_
+        sel = QItemSelection()
+        for row, pid in enumerate(m.ids):
+            meta = m.meta.get(pid)
+            if self.view[0] == "dups" and meta and meta["dup_best"]:
+                continue
+            sel.select(m.index(row), m.index(row))
+        self.grid.selectionModel().select(sel, QItemSelectionModel.ClearAndSelect)
+
+    def trash_selected(self):
+        ids = self.grid.selected_ids()
+        if not ids:
+            info(self, "Elimina", "Seleziona prima le foto: clic sul cerchio in alto a sinistra di ogni foto, "
+                                  "oppure Ctrl+clic, oppure «Seleziona tutto».")
+            return
+        if self.trash_photos(ids, self):
+            self.run_postprocess_quiet()
+            self.reload()
 
     def target_ids(self):
         sel = self.grid.selected_ids()
@@ -550,8 +614,8 @@ class MainWindow(QMainWindow):
         self.view = ("search", t)
         self.stack.setCurrentIndex(0)
         self.title.setText(f"🔎 «{t}»")
-        self.btn_trash_all.setVisible(False)
-        self.btn_sel_all.setVisible(False)
+        self.btn_sel_props.setVisible(False)
+        self.grid.show_dup_badges = False
         self.reload()
 
     def _search_ids(self, text):
@@ -1121,6 +1185,14 @@ class MainWindow(QMainWindow):
     def run_postprocess(self):
         self.run_task(lambda w: Pipeline(DB(), progress=w.progress.emit, cancelled=w.is_cancelled).postprocess(),
                       "Ricalcolo migliori, doppioni ed eventi…", lambda _: (self.refresh_sidebar(), self.reload()))
+
+    def run_postprocess_quiet(self):
+        """Dopo un'eliminazione ricalcolo doppioni e migliori (veloce)."""
+        def job(w):
+            p = Pipeline(DB(), progress=w.progress.emit, cancelled=w.is_cancelled)
+            p.find_duplicates()
+            p.mark_best()
+        self.run_task(job, "Aggiorno doppioni e migliori…", lambda _: (self.refresh_sidebar(), self.reload()))
 
     def run_reclassify(self):
         self.run_task(lambda w: Pipeline(DB(), progress=w.progress.emit, cancelled=w.is_cancelled).reclassify_genres(),

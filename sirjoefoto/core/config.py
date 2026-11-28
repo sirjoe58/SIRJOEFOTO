@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 APP_NAME = "SirJoe Foto"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".tif", ".tiff", ".webp", ".heic", ".heif"}
 VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".3gp", ".wmv", ".mts", ".m2ts", ".webm"}

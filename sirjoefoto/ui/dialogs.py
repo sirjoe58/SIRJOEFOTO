@@ -105,7 +105,7 @@ class SettingsDialog(QDialog):
         f.addRow("Severità riconoscimento volti (più alto = più severo):", self.face_match)
         self.dup_th = QSpinBox()
         self.dup_th.setRange(0, 16)
-        self.dup_th.setValue(int(self.db.getf("dup_threshold", 8)))
+        self.dup_th.setValue(int(self.db.getf("dup_threshold", 10)))
         f.addRow("Somiglianza per «quasi uguali» (più alto = più foto raggruppate):", self.dup_th)
         self.event_gap = QSpinBox()
         self.event_gap.setRange(2, 72)
@@ -214,7 +214,7 @@ class SettingsDialog(QDialog):
         db.set("use_gpu", int(self.use_gpu.isChecked()))
         db.set("use_faces", int(self.use_faces.isChecked()))
         changed_q = int(db.getf("best_threshold", 62)) != self.best_th.value() or \
-            int(db.getf("dup_threshold", 8)) != self.dup_th.value() or \
+            int(db.getf("dup_threshold", 10)) != self.dup_th.value() or \
             abs(db.getf("face_match", 0.42) - self.face_match.value()) > 1e-6 or \
             int(db.getf("event_gap_hours", 16)) != self.event_gap.value()
         db.set("best_threshold", self.best_th.value())
@@ -646,7 +646,7 @@ class GenresDialog(QDialog):
         lay.addWidget(QLabel("Spunta i generi da usare. Puoi aggiungerne di nuovi: scrivi il nome in italiano e, se vuoi, "
                              "una breve descrizione di cosa si vede nella foto."))
         self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["Genere", "Descrizione per l'AI (inglese)", "Foto"])
+        self.table.setHorizontalHeaderLabels(["Genere", "Descrizione per l'AI (in inglese, più frasi separate da |)", "Foto"])
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.verticalHeader().hide()
@@ -687,7 +687,7 @@ class GenresDialog(QDialog):
         if not name:
             return
         desc = self.new_desc.text().strip() or name
-        prompt = "a photo of " + translate_it(desc)
+        prompt = translate_it(desc)
         self.db.ex("INSERT OR IGNORE INTO genres(name,prompt,builtin) VALUES(?,?,0)", (name, prompt))
         self.new_name.clear()
         self.new_desc.clear()

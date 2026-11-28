@@ -1,0 +1,28 @@
+name: Calibrazione generi
+
+on:
+  push:
+    branches: [calibrazione]
+    paths: ["tools/**", "sirjoefoto/core/clip_ai.py", ".github/workflows/calibra.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  calibra:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install onnxruntime==1.20.1 tokenizers==0.21.0 "numpy<2.3" opencv-python-headless==4.10.0.84 Pillow==11.0.0
+      - run: python tools/calibra.py
+      - name: Salva i risultati nel ramo
+        run: |
+          git config user.name "calibrazione-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add results
+          git commit -m "Risultati calibrazione" || echo nulla
+          git push

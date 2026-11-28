@@ -28,7 +28,7 @@ class PhotoModel(QAbstractListModel):
         for s in range(0, len(self.ids), 900):
             chunk = self.ids[s:s + 900]
             q = ",".join("?" * len(chunk))
-            for r in self.db.q(f"SELECT p.id, p.taken, p.quality, p.best, p.is_video, p.filename, p.face_count, p.duration, "
+            for r in self.db.q(f"SELECT p.id, p.taken, p.quality, p.best, p.is_video, p.filename, p.face_count, p.duration, p.dup_group, p.dup_best, "
                                f"pl.city FROM photos p LEFT JOIN places pl ON pl.id=p.place_id WHERE p.id IN ({q})", chunk):
                 self.meta[r["id"]] = r
 
@@ -106,6 +106,30 @@ class ThumbDelegate(QStyledItemDelegate):
             p.setPen(QColor("#888"))
             p.drawText(img_rect, Qt.AlignCenter, "…")
         m = index.data(Qt.UserRole + 1)
+        sel = bool(opt.state & QStyle.State_Selected)
+        # casella di selezione (clic per selezionare più foto senza tenere premuto Ctrl)
+        cb = self.view.check_rect(opt.rect)
+        p.setPen(QPen(QColor("white"), 2))
+        p.setBrush(QColor("#1f6feb") if sel else QColor(0, 0, 0, 90))
+        p.drawEllipse(cb)
+        if sel:
+            p.setPen(QPen(QColor("white"), 2.5))
+            p.drawLine(cb.left() + 6, cb.center().y(), cb.left() + 10, cb.bottom() - 6)
+            p.drawLine(cb.left() + 10, cb.bottom() - 6, cb.right() - 5, cb.top() + 7)
+        if m and self.view.show_dup_badges and m["dup_group"]:
+            keep = bool(m["dup_best"])
+            txt = "DA TENERE" if keep else "DOPPIONE"
+            f = p.font()
+            f.setPointSize(8)
+            f.setBold(True)
+            p.setFont(f)
+            w = p.fontMetrics().horizontalAdvance(txt) + 12
+            br = QRect(img_rect.left() + (img_rect.width() - w) // 2, img_rect.bottom() - 22, w, 18)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor("#16a34a") if keep else QColor("#dc2626"))
+            p.drawRoundedRect(br, 9, 9)
+            p.setPen(QColor("white"))
+            p.drawText(br, Qt.AlignCenter, txt)
         if m:
             if m["best"]:
                 p.setPen(Qt.NoPen)
@@ -124,7 +148,6 @@ class ThumbDelegate(QStyledItemDelegate):
             f = p.font()
             f.setPointSize(9)
             p.setFont(f)
-            sel = opt.state & QStyle.State_Selected
             p.setPen(QColor("white") if sel else (QColor("#c8c8c8") if dark else QColor("#4b5563")))
             tr = QRect(r.x() + 4, r.y() + s + 4, r.width() - 8, 22)
             p.drawText(tr, Qt.AlignCenter, p.fontMetrics().elidedText(txt, Qt.ElideRight, tr.width()))
@@ -133,6 +156,7 @@ class ThumbDelegate(QStyledItemDelegate):
 
 class PhotoGrid(QListView):
     openPhoto = Signal(int)
+    deletePressed = Signal()
 
     def __init__(self, db):
         super().__init__()
@@ -152,7 +176,23 @@ class PhotoGrid(QListView):
         self.setBatchSize(200)
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.verticalScrollBar().setSingleStep(30)
+        self.show_dup_badges = False
         self.doubleClicked.connect(lambda i: self.openPhoto.emit(i.data(Qt.UserRole)))
+
+    @staticmethod
+    def check_rect(item_rect):
+        return QRect(item_rect.left() + 10, item_rect.top() + 10, 24, 24)
+
+    def mousePressEvent(self, e):
+        idx = self.indexAt(e.position().toPoint())
+        if idx.isValid() and e.button() == Qt.LeftButton:
+            r = self.visualRect(idx)
+            if self.check_rect(r).adjusted(-4, -4, 4, 4).contains(e.position().toPoint()):
+                from PySide6.QtCore import QItemSelectionModel
+                self.selectionModel().select(idx, QItemSelectionModel.Toggle)
+                self.selectionModel().setCurrentIndex(idx, QItemSelectionModel.NoUpdate)
+                return
+        super().mousePressEvent(e)
 
     def set_thumb_size(self, s):
         self.thumb_size = s
@@ -167,6 +207,9 @@ class PhotoGrid(QListView):
         return list(self.model_.ids)
 
     def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Delete:
+            self.deletePressed.emit()
+            return
         if e.key() in (Qt.Key_Return, Qt.Key_Enter):
             i = self.currentIndex()
             if i.isValid():
