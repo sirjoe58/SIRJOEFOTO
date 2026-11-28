@@ -7,7 +7,7 @@ from collections import defaultdict
 from .config import IMAGE_EXT, VIDEO_EXT, data_dir
 
 EXCLUDE_NAMES = {
-    "windows", "program files", "program files (x86)", "programdata", "appdata", "$recycle.bin",
+    "_da_eliminare", "windows", "program files", "program files (x86)", "programdata", "appdata", "$recycle.bin",
     "system volume information", "recovery", "$windows.~bt", "$windows.~ws", "msocache", "perflogs",
     "node_modules", ".git", ".svn", "__pycache__", "site-packages", "temp", "tmp", "cache", "caches",
     ".cache", "thumbnails", ".thumbnails", "steamapps", "drivers", "intel", "nvidia", "amd",

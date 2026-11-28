@@ -1,5 +1,6 @@
 """Finestra principale di SirJoe Foto."""
 import os
+import sys
 import shutil
 from datetime import datetime, date
 from pathlib import Path
@@ -24,6 +25,19 @@ from .flow import FlowLayout, group
 from .people import PeoplePage
 from .mapview import MapPage
 from . import dialogs as D
+
+def _is_network_path(p):
+    """Vero per percorsi di rete (\\\\NAS\\...) e unità di rete (es. Z:), che non hanno Cestino."""
+    if p.startswith("\\\\") or p.startswith("//"):
+        return True
+    if sys.platform.startswith("win") and len(p) > 1 and p[1] == ":":
+        try:
+            import ctypes
+            return ctypes.windll.kernel32.GetDriveTypeW(p[:2] + "\\") == 4
+        except Exception:
+            return False
+    return False
+
 
 # foto e video di scarsa qualità proposti per l'eliminazione
 DISCARD_SQL = ("(p_sharp<0.32 OR p_exposure<0.25 OR (p_face_count>0 AND p_eyes<0.25) "
@@ -441,6 +455,7 @@ class MainWindow(QMainWindow):
         t = self.view_title(v)
         self.title.setText(t() if callable(t) else t)
         self.btn_sel_props.setVisible(v[0] in ("dups", "discard"))
+        self._preselect = True
         self.grid.show_dup_badges = v[0] == "dups"
         self.reload()
 
@@ -559,9 +574,10 @@ class MainWindow(QMainWindow):
                         rs.append("video molto mosso")
                     reasons[r["id"]] = ", ".join(rs)
         self.grid.model_.set_ids(ids, reasons)
-        if self.view[0] in ("dups", "discard"):
-            # le proposte da eliminare sono già selezionate: si possono togliere con un clic sul cerchio
+        if self.view[0] in ("dups", "discard") and getattr(self, "_preselect", False):
+            # appena aperta la pagina le proposte sono già selezionate: si tolgono con un clic sul cerchio
             self.select_proposals()
+        self._preselect = False
         self._sel_changed()
 
     def _sel_changed(self, *a):
@@ -595,9 +611,22 @@ class MainWindow(QMainWindow):
             info(self, "Elimina", "Seleziona prima le foto: clic sul cerchio in alto a sinistra di ogni foto, "
                                   "oppure Ctrl+clic, oppure «Seleziona tutto».")
             return
-        if self.trash_photos(ids, self):
+        note = ""
+        if self.view[0] == "discard":
+            # le copie identiche di una foto da scartare sono da scartare anche loro,
+            # altrimenti dopo l'eliminazione comparirebbe la copia al suo posto
+            q = ",".join(map(str, ids))
+            # solo copie identiche (stesso contenuto) o copie anch'esse da scartare: mai una versione buona
+            copies = [r[0] for r in self.db.q(
+                f"SELECT p.id FROM photos p WHERE p.missing=0 AND p.id NOT IN ({q}) AND ("
+                f" p.sha1 IN (SELECT sha1 FROM photos WHERE id IN ({q}) AND sha1 IS NOT NULL) OR ("
+                f" p.dup_group IN (SELECT dup_group FROM photos WHERE id IN ({q}) AND dup_group IS NOT NULL)"
+                f" AND {DISCARD_SQL_P}))")]
+            if copies:
+                note = f"\n\nAlcune di queste foto hanno anche {len(copies)} copie identiche o quasi: anche quelle sono da scartare e verranno eliminate."
+                ids = ids + copies
+        if self.trash_photos(ids, self, note):
             self.run_postprocess_quiet()
-            self.reload()
 
     def target_ids(self):
         sel = self.grid.selected_ids()
@@ -923,41 +952,76 @@ class MainWindow(QMainWindow):
         if not quiet:
             info(self, "XMP", f"Scritti {n} file XMP accanto alle foto.\nWindows, Lightroom e digiKam potranno leggere persone, luogo e generi.")
 
-    def trash_photos(self, ids, parent=None):
+    def trash_photos(self, ids, parent=None, extra_note=""):
+        """Sposta i file nel Cestino (o, per il NAS, nella cartella «_da_eliminare», che non viene catalogata).
+        Controlla che ogni file sia davvero sparito e avvisa se qualcosa non è andato."""
+        ids = list(dict.fromkeys(ids))
         if not ids:
             return False
-        if not ask(parent or self, "Sposta nel Cestino",
-                   f"Spostare {len(ids)} file nel Cestino di Windows?\n(Le foto sul NAS vanno nella cartella «_da_eliminare».)"):
+        if not ask(parent or self, "Elimina",
+                   f"Spostare {len(ids)} file nel Cestino di Windows?{extra_note}\n\n"
+                   "(Le foto sul NAS, che non ha Cestino, vanno nella cartella «_da_eliminare» accanto alla foto.)"):
             return False
         try:
             from send2trash import send2trash
         except Exception:
             send2trash = None
-        done = 0
-        for pid in ids:
-            p = self.db.val("SELECT path FROM photos WHERE id=?", (pid,))
-            if not p:
-                continue
-            try:
-                if not os.path.exists(p):
-                    pass
-                elif send2trash and not p.startswith("\\\\"):
-                    send2trash(os.path.normpath(p))
-                else:
-                    raise OSError
-            except Exception:
-                try:
-                    d = Path(p).parent / "_da_eliminare"
-                    d.mkdir(exist_ok=True)
-                    shutil.move(p, tools.unique_path(d / Path(p).name))
-                except Exception:
+        done, moved, failed = 0, 0, []
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            for k, pid in enumerate(ids):
+                if k % 20 == 0:
+                    self.lbl_status.setText(f"Elimino {k + 1} di {len(ids)}…")
+                    QApplication.processEvents()
+                p = self.db.val("SELECT path FROM photos WHERE id=?", (pid,))
+                if not p:
                     continue
-            self.db.ex("UPDATE photos SET missing=1 WHERE id=?", (pid,))
-            self.db.ex("DELETE FROM album_photos WHERE photo_id=?", (pid,))
-            done += 1
+                p = os.path.normpath(p)
+                err = None
+                if os.path.exists(p):
+                    if send2trash and not _is_network_path(p):
+                        try:
+                            send2trash(p)
+                        except Exception as e:
+                            err = e
+                    if os.path.exists(p):
+                        # NAS o Cestino non disponibile: sposto in «_da_eliminare»
+                        try:
+                            d = Path(p).parent / "_da_eliminare"
+                            d.mkdir(exist_ok=True)
+                            shutil.move(p, str(tools.unique_path(d / Path(p).name)))
+                            moved += 1
+                        except Exception as e:
+                            err = e
+                if os.path.exists(p):
+                    failed.append((p, str(err) if err else "file in uso o senza permesso"))
+                    continue
+                self.db.ex("UPDATE photos SET missing=1 WHERE id=?", (pid,))
+                self.db.ex("DELETE FROM album_photos WHERE photo_id=?", (pid,))
+                done += 1
+        finally:
+            QApplication.restoreOverrideCursor()
+            self.lbl_status.setText("Pronto")
         self._clip_cache = None
+        # tolgo subito dalla vista le foto eliminate
+        gone = set(ids) - {pid for pid in ids if self.db.val("SELECT missing FROM photos WHERE id=?", (pid,)) == 0}
+        m = self.grid.model_
+        keep_sel = [pid for pid in self.grid.selected_ids() if pid not in gone]
+        m.set_ids([pid for pid in m.ids if pid not in gone], m.reasons)
+        self.grid.select_ids(keep_sel)
         self.refresh_sidebar()
-        self.statusBar().showMessage(f"{done} file spostati nel Cestino", 5000)
+        msg = f"Eliminati {done} file."
+        if moved:
+            msg += f"\n{moved} erano sul NAS e sono stati messi nelle cartelle «_da_eliminare» (non entrano nel catalogo): puoi svuotarle quando vuoi."
+        if failed:
+            msg += f"\n\nNon è stato possibile eliminare {len(failed)} file:\n" + "\n".join(
+                f"• {Path(p).name} – {e[:120]}" for p, e in failed[:10])
+            if len(failed) > 10:
+                msg += f"\n… e altri {len(failed) - 10}"
+            msg += "\n\nSuccede se il file è aperto in un altro programma o se la cartella è protetta."
+            warn(parent or self, "Elimina", msg)
+        else:
+            self.statusBar().showMessage(msg.replace("\n", " "), 8000)
         return True
 
     def export_photos(self, ids):

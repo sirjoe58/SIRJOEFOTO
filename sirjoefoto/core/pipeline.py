@@ -14,7 +14,7 @@ from . import metadata as md
 from .genres import DEFAULT_GENRES, GENRES_VERSION, PERSON_GENRES
 
 MONTHS = ["", "gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic"]
-SKIP_DIRS = {"$recycle.bin", "system volume information", ".thumbnails", "@eadir", ".trash", "thumbs", ".git"}
+SKIP_DIRS = {"_da_eliminare", "$recycle.bin", "system volume information", ".thumbnails", "@eadir", ".trash", "thumbs", ".git"}
 
 
 def ensure_genres(db: DB):
